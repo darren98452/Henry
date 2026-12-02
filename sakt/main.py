@@ -1,6 +1,25 @@
+"""
+Henry SAKT Cloud Function.
+
+Loads the trained SAKT weights (sakt_weights.json, produced by
+training/train_sakt.py) and runs the forward pass in pure Python, so the
+function needs no numpy/torch at runtime.
+
+Input : { word, history: [{quality: 0-5, timestamp}], now }
+Output: { mastery, interval, repetition }
+
+  mastery    = model's P(the learner recalls the word at the next review)
+  interval   = days until the next review (exponential in mastery)
+  repetition = current streak of successful reviews (quality >= 3)
+
+A review counts as correct when quality >= 3 (the SM-2 convention the app
+already uses). The model was trained on correct/incorrect sequences, so the
+0-5 rating is reduced to that binary signal.
+"""
+
 import json
 import math
-import hashlib
+import os
 from datetime import datetime, timezone
 
 from firebase_admin import initialize_app
@@ -8,170 +27,124 @@ from firebase_functions import https_fn
 
 initialize_app()
 
-D_MODEL   = 32
-D_FF      = 64
-MAX_SEQ   = 50
-DECAY_K   = 0.05
+_HERE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(_HERE, "sakt_weights.json")) as _f:
+    _W = json.load(_f)
 
-def dot(a, b):
-    return sum(x * y for x, y in zip(a, b))
+D_MODEL = _W["_meta"]["d_model"]
+MAX_SEQ = _W["_meta"]["max_seq"]
+PRIOR_MASTERY = 0.3          # returned before the first review
 
-def mat_vec(M, v):
-    return [dot(row, v) for row in M]
 
-def add_vec(a, b):
+# ---------------------------------------------------------------- tiny linear algebra
+def _linear(name, v):
+    W, b = _W[f"{name}.weight"], _W[f"{name}.bias"]
+    return [sum(w * x for w, x in zip(row, v)) + bi for row, bi in zip(W, b)]
+
+
+def _add(a, b):
     return [x + y for x, y in zip(a, b)]
 
-def scale_vec(s, v):
-    return [s * x for x in v]
 
-def relu(v):
-    return [max(0.0, x) for x in v]
+def _layer_norm(name, v, eps=1e-5):
+    mean = sum(v) / len(v)
+    var = sum((x - mean) ** 2 for x in v) / len(v)
+    inv = 1.0 / math.sqrt(var + eps)
+    g, b = _W[f"{name}.weight"], _W[f"{name}.bias"]
+    return [(x - mean) * inv * gi + bi for x, gi, bi in zip(v, g, b)]
 
-def sigmoid(x):
-    if x >= 0:
-        return 1.0 / (1.0 + math.exp(-x))
-    e = math.exp(x)
-    return e / (1.0 + e)
 
-def softmax(v):
+def _softmax(v):
     m = max(v)
     e = [math.exp(x - m) for x in v]
     s = sum(e)
     return [x / s for x in e]
 
-def layer_norm(v, eps=1e-6):
-    mean = sum(v) / len(v)
-    var  = sum((x - mean) ** 2 for x in v) / len(v)
-    std  = math.sqrt(var + eps)
-    return [(x - mean) / std for x in v]
 
-def _lcg(seed):
-    a, c, m = 1664525, 1013904223, 2**32
-    state = seed % m
-    while True:
-        state = (a * state + c) % m
-        yield (state / m) * 2 - 1
+def _sigmoid(x):
+    if x >= 0:
+        return 1.0 / (1.0 + math.exp(-x))
+    e = math.exp(x)
+    return e / (1.0 + e)
 
-def xavier_matrix(rows, cols, seed):
-    gen   = _lcg(seed)
-    limit = math.sqrt(6.0 / (rows + cols))
-    return [[next(gen) * limit for _ in range(cols)] for _ in range(rows)]
 
-def xavier_vector(size, seed):
-    gen   = _lcg(seed)
-    limit = math.sqrt(6.0 / size)
-    return [next(gen) * limit for _ in range(size)]
+# ---------------------------------------------------------------- SAKT forward pass
+def predict_recall(responses):
+    """P(correct at the next attempt) given past 0/1 responses (most recent last)."""
+    responses = responses[-MAX_SEQ:]
+    T = len(responses)
+    pos, inter = _W["pos.weight"], _W["interaction.weight"]
 
-def word_embedding(word):
-    h   = int(hashlib.md5(word.lower().encode()).hexdigest(), 16)
-    gen = _lcg(h)
-    raw = [next(gen) for _ in range(D_MODEL)]
-    norm = math.sqrt(sum(x * x for x in raw)) + 1e-9
-    return [x / norm for x in raw]
+    keys, values = [], []
+    for i, r in enumerate(responses):
+        kv = _add(inter[r], pos[i])
+        keys.append(_linear("W_k", kv))
+        values.append(_linear("W_v", kv))
 
-def positional_encoding(pos, d=D_MODEL):
-    enc = []
-    for i in range(d):
-        angle = pos / (10000 ** (2 * (i // 2) / d))
-        enc.append(math.sin(angle) if i % 2 == 0 else math.cos(angle))
-    return enc
+    # the query for "the attempt after position T-1" sits at position T
+    q_in = _add(_W["query"], pos[T])
+    q = _linear("W_q", q_in)
+    scale = math.sqrt(D_MODEL)
+    attn = _softmax([sum(a * b for a, b in zip(q, k)) / scale for k in keys])
+    ctx = [sum(a * v[d] for a, v in zip(attn, values)) for d in range(D_MODEL)]
 
-class SAKTLayer:
-    def __init__(self, seed_offset=0):
-        s = seed_offset
-        self.W_q = xavier_matrix(D_MODEL, D_MODEL, s + 1)
-        self.W_k = xavier_matrix(D_MODEL, D_MODEL, s + 2)
-        self.W_v = xavier_matrix(D_MODEL, D_MODEL, s + 3)
-        self.W_o = xavier_matrix(D_MODEL, D_MODEL, s + 4)
-        self.W_1 = xavier_matrix(D_FF,    D_MODEL, s + 5)
-        self.b_1 = xavier_vector(D_FF,             s + 6)
-        self.W_2 = xavier_matrix(D_MODEL, D_FF,    s + 7)
-        self.b_2 = xavier_vector(D_MODEL,           s + 8)
-        self.W_out = xavier_vector(D_MODEL, s + 9)
-        self.b_out = 0.0
+    h = _layer_norm("ln1", _add(q_in, _linear("W_o", ctx)))
+    ff = _linear("ff2", [max(0.0, x) for x in _linear("ff1", h)])
+    h = _layer_norm("ln2", _add(h, ff))
+    return _sigmoid(_linear("out", h)[0])
 
-    def attention(self, queries, keys, values, decay_weights):
-        scale = math.sqrt(D_MODEL)
-        out   = []
-        for i in range(len(queries)):
-            q = mat_vec(self.W_q, queries[i])
-            scores = []
-            for j in range(i + 1):
-                k = mat_vec(self.W_k, keys[j])
-                scores.append(dot(q, k) / scale * decay_weights[j])
-            attn = softmax(scores) if scores else [1.0]
-            ctx = [0.0] * D_MODEL
-            for j, a in enumerate(attn):
-                v = mat_vec(self.W_v, values[j])
-                ctx = add_vec(ctx, scale_vec(a, v))
-            out.append(mat_vec(self.W_o, ctx))
-        return out
 
-    def forward(self, exercise_embs, interaction_embs, decay_weights):
-        N = len(exercise_embs)
-        attn_out = self.attention(exercise_embs, interaction_embs, interaction_embs, decay_weights)
-        attn_out = [layer_norm(add_vec(exercise_embs[i], attn_out[i])) for i in range(N)]
-        ff_out = []
-        for i in range(N):
-            h = add_vec(mat_vec(self.W_1, attn_out[i]), self.b_1)
-            h = relu(h)
-            h = add_vec(mat_vec(self.W_2, h), self.b_2)
-            ff_out.append(layer_norm(add_vec(attn_out[i], h)))
-        return [sigmoid(dot(self.W_out, h) + self.b_out) for h in ff_out]
+# ---------------------------------------------------------------- scheduling
+# Review ladder (days) for a growing streak of correct reviews, SM-2 style.
+_LADDER = [1, 3, 7, 14, 30, 60, 120, 180]
 
-_sakt_layer = SAKTLayer(seed_offset=42)
-_W_interact = xavier_matrix(D_MODEL, D_MODEL, seed=7)
-
-def interaction_embedding(exercise_emb, response):
-    sign = 1.0 if response >= 3 else -1.0
-    return layer_norm(mat_vec(_W_interact, scale_vec(sign, exercise_emb)))
 
 def mastery_to_interval(mastery, repetition):
-    if mastery < 0.30:
+    """A wrong answer resets to tomorrow; each correct review in a row climbs the
+    ladder, and the model's recall probability stretches or shrinks the step
+    (x0.5 at mastery 0, x1.5 at mastery 1)."""
+    if repetition == 0:
         return 1
-    base       = math.exp(mastery * 5.0) - 1
-    rep_factor = 1.0 + 0.15 * min(repetition, 20)
-    return max(1, min(math.ceil(base * rep_factor * 0.5), 180))
+    base = _LADDER[min(repetition, len(_LADDER)) - 1]
+    return max(1, min(180, round(base * (0.5 + mastery))))
 
-def run_sakt(word, history, now_iso):
+
+def run_sakt(word, history, now_iso=None):
     if not history:
-        return {"mastery": 0.3, "interval": 1, "repetition": 0}
-    now     = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
-    history = history[-MAX_SEQ:]
-    timestamps = [datetime.fromisoformat(h["timestamp"].replace("Z", "+00:00")) for h in history]
-    decay_weights = [math.exp(-DECAY_K * max(0.0, (now - ts).total_seconds() / 86400.0)) for ts in timestamps]
-    base_emb = word_embedding(word)
-    exercise_embs, interact_embs = [], []
-    for i, h in enumerate(history):
-        e_i = layer_norm(add_vec(base_emb, positional_encoding(i)))
-        exercise_embs.append(e_i)
-        interact_embs.append(interaction_embedding(e_i, h["quality"]))
-    mastery = float(_sakt_layer.forward(exercise_embs, interact_embs, decay_weights)[-1])
+        return {"mastery": PRIOR_MASTERY, "interval": 1, "repetition": 0}
+    responses = [1 if h["quality"] >= 3 else 0 for h in history]
+    mastery = predict_recall(responses)
     repetition = 0
-    for h in reversed(history):
-        if h["quality"] >= 3:
+    for r in reversed(responses):
+        if r:
             repetition += 1
         else:
             break
-    return {"mastery": round(mastery, 4), "interval": mastery_to_interval(mastery, repetition), "repetition": repetition}
+    return {
+        "mastery": round(mastery, 4),
+        "interval": mastery_to_interval(mastery, repetition),
+        "repetition": repetition,
+    }
+
 
 @https_fn.on_request()
 def sakt_predict(req: https_fn.Request) -> https_fn.Response:
     cors_headers = {
-        "Access-Control-Allow-Origin":  "*",
+        "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type, Authorization",
     }
     if req.method == "OPTIONS":
         return https_fn.Response("", status=204, headers=cors_headers)
     try:
-        body    = req.get_json(silent=True) or {}
-        word    = body.get("word", "unknown")
+        body = req.get_json(silent=True) or {}
+        word = body.get("word", "unknown")
         history = body.get("history", [])
         now_iso = body.get("now", datetime.now(timezone.utc).isoformat())
-        result  = run_sakt(word, history, now_iso)
-        return https_fn.Response(json.dumps(result), status=200, headers={**cors_headers, "Content-Type": "application/json"})
+        result = run_sakt(word, history, now_iso)
+        return https_fn.Response(json.dumps(result), status=200,
+                                 headers={**cors_headers, "Content-Type": "application/json"})
     except Exception as exc:
-        error = {"error": str(exc), "mastery": 0.3, "interval": 1, "repetition": 0}
-        return https_fn.Response(json.dumps(error), status=500, headers={**cors_headers, "Content-Type": "application/json"})
+        error = {"error": str(exc), "mastery": PRIOR_MASTERY, "interval": 1, "repetition": 0}
+        return https_fn.Response(json.dumps(error), status=500,
+                                 headers={**cors_headers, "Content-Type": "application/json"})
