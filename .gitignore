@@ -25,3 +25,14 @@ dist-ssr
 dist/
 node_modules/
 .env
+
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Firebase local cache
+.firebase/
+
+# SAKT training data (downloaded by sakt/training/train_sakt.py)
+sakt/training/data/

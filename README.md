@@ -8,12 +8,33 @@ Henry is a full-stack vocabulary trainer that adapts to your learning pace. It t
 
 ## How It Works
 
-Henry uses **SAKT (Self-Attentive Knowledge Tracing)** — a machine learning model that runs as a Firebase Cloud Function. Every time you review a word, the model analyzes your entire history with that word and predicts your current mastery level. It then schedules your next review using exponential spaced repetition.
+Henry uses **SAKT (Self-Attentive Knowledge Tracing)**, a small transformer that runs as a Firebase Cloud Function. Every time you review a word, the model reads your answer history for that word (up to the last 50 reviews) and predicts the probability that you will recall it next time. That probability, together with your current streak, sets the next review date: a miss brings the word back tomorrow, and each correct review in a row moves it up a 1 → 3 → 7 → 14 → 30 → 60 → 120 → 180-day ladder, stretched or shortened by the predicted recall.
+
+## The SAKT model
+
+| | |
+|---|---|
+| Architecture | 1 causal self-attention layer (d = 32), feed-forward (64), LayerNorm, sigmoid output |
+| Training data | ASSISTments 2009 skill-builder (DKVMN split), cut into per-skill practice sequences to match Henry's per-word histories |
+| Test AUC | **0.710** (accuracy 72.1%) |
+| Baseline (running share of correct answers) | 0.706 AUC |
+| Previous version (random, untrained weights) | 0.405 AUC |
+| Inference | Pure Python, no numpy/torch needed at runtime; matches PyTorch to < 1e-7 |
+
+Retrain with:
+
+```bash
+cd sakt/training
+pip install -r requirements.txt
+python train_sakt.py        # downloads the data, trains (~1 min on CPU), writes sakt/sakt_weights.json
+```
+
+**Limitations.** The model is trained on maths practice data, not vocabulary reviews, and the dataset has no timestamps, so the model does not yet account for the time between reviews. It only edges out a simple running-average baseline. The next step is to fine-tune it on Henry's own review logs, including time gaps.
 
 ## Features
 
 - 🦉 **Adaptive Learning** — Reviews are scheduled based on your personal mastery of each word
-- 🧠 **SAKT Model** — Self-attention based knowledge tracing for accurate mastery prediction
+- 🧠 **SAKT Model** — Self-attention knowledge tracing model trained on ASSISTments 2009
 - 📊 **Progress Tracking** — See your mastery score and streaks for every word
 - 🔐 **Authentication** — Sign in with Google or Email/Password
 - ☁️ **Cloud Sync** — Your vocabulary data syncs in real time across devices via Firebase
@@ -63,9 +84,6 @@ npm run build && firebase deploy
 ```
 
 ## Project Structure
-Henry/
-Got it! Here's the corrected project structure block you can paste directly into GitHub:
-
 ```
 Henry/
 ├── components/         # Reusable React UI components
@@ -75,7 +93,9 @@ Henry/
 ├── hooks/              # Custom React hooks
 ├── database/           # Database schema and helpers
 ├── sakt/               # Python Cloud Function (SAKT ML model)
-│   └── main.py         # SAKT model + Firebase Function entry point
+│   ├── main.py         # SAKT inference + Firebase Function entry point
+│   ├── sakt_weights.json  # Trained weights
+│   └── training/       # Training script (PyTorch)
 ├── public/             # Static assets
 ├── dist/               # Production build output
 ├── App.tsx             # Root React component
@@ -89,7 +109,6 @@ Henry/
 └── tsconfig.json       # TypeScript configuration
 ```
 
-This matches exactly what you have in your project.
 ## Live App
 
 🌐 [henry-sakt.web.app](https://henry-sakt.web.app)
